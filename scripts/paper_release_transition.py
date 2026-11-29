@@ -48,11 +48,31 @@ CLOUD_BASE_COMMIT = '37e1be8672371d0d6acc14fb708049bc849e4a90'
 CLOUD_BASE_RELEASE = '35de7eb4d483b9a277e5f2203cb67b51a3a36e40bdb20fdc0f79677701be1292'
 CLOUD_TARGET_RELEASE = 'e55a303b2fa9e50aef8b4ac0287a62da84be649e0134b030487441f31f3cd606'
 DISCORD_FORMAT_BASE_COMMIT = 'd045e989ced5e089c10099c69ef04acf2ed63160'
+# Chained after the installed Discord format release (121069c): the eight
+# account paper pilot adds four runtime modules and one reflect.py line.
+PILOT_BASE_COMMIT = '121069c6a7a79051e00be7ac40278d925d865456'
+PILOT_BASE_RELEASE = 'a4ba72fe0a759b5eab6fe353c2986e69aa075e02be19f85e7a43c28aceb055bd'
+PILOT_BASE_RUNTIME = '33f6c6329f1bc5383d12d5cafce8e13255eb68a02a2bf2bba9ec60ccb370114f'
+PILOT_ADDED_MODULES = {'paper_offline.py','pilot_market.py','pilot_paper.py','pilot_replay.py'}
+PILOT_PURPOSE = 'paper_pilot_release_transition_v1'
 STORAGE_LIMIT_BASE_COMMIT = 'ecf8ac5688d68a18669790ae88bacd3e48c3da85'
 STORAGE_LIMIT_BASE_RELEASE = 'a4ba72fe0a759b5eab6fe353c2986e69aa075e02be19f85e7a43c28aceb055bd'
 STORAGE_LIMIT_TARGET_RELEASE = '387ecd4f3dd27f7d50a98b7506b5630db77920d2082cd886a1a8e5417c89a116'
 BACKUP_RESTART_BASE_COMMIT = 'e96404684f9d5bd5e7dc97ed531406c92d65632e'
 BACKUP_RESTART_TARGET_RELEASE = '78bf02b0c767cedd79f52351cde74284513179f09610aebee8820f58e3d06692'
+# Chained after the installed backup restart release (4021b84, runtime 3b7e...;
+# scripts/backup_restart_release_plan.json): lot 1 (LAT-120, decisions of
+# Thomas 2026-11-17 and 2026-11-18) adds the reviewed paper pilot modules and
+# the history retention module, and changes reflect.py (pilot), the paper
+# worker and, for the audited worker latch recovery (LAT-121, decision of
+# Thomas 2026-11-19), paper_safety.py only. LAT-121 updates this same lot 1
+# plan instead of chaining another transition.
+LOT1_BASE_COMMIT = '4021b842e3b0c5713043b64c90e2ef5892f3daf7'
+LOT1_BASE_RELEASE = BACKUP_RESTART_TARGET_RELEASE
+LOT1_BASE_RUNTIME = '3b7eb68929b48c502a3b041768069274d05e7dd1508cf97e56366737b7b82258'
+LOT1_ADDED_MODULES = PILOT_ADDED_MODULES | {'paper_history_retention.py'}
+LOT1_MODULES = {'reflect.py','paired_worker.py','paper_safety.py'}
+LOT1_PURPOSE = 'paper_lot1_release_transition_v1'
 TARGET = dict(project='f78f42d9-20ec-44f6-ae3f-f8bb79ee7000',
               service='8b94cbc9-293e-4222-a8a7-698b656985f7',
               environment='fdcc71a3-00a9-410c-8d6f-59af9bc98d36')
@@ -72,6 +92,16 @@ COMPONENTS = (
     ('pc_lifecycle', 'supervisor', 'supervisor_lifecycle.json', 'binding'),
     ('pc_launch', 'launch', '', 'release_hash'),
 )
+# Append-only operational history inside the two binding databases. Their
+# rows grow whenever the worker renews access or reports usage, so a
+# completed-transition replay must tolerate new rows there while still
+# refusing every other non-binding mutation.
+_HISTORY_TABLES = {
+    'worker/adaptive_200/model_access_refresh.sqlite': ('renewals',),
+    'worker/adaptive_200/supervisor_usage_feed.sqlite': ('events', 'snapshots'),
+}
+_RENEWAL_DB = 'worker/adaptive_200/model_access_refresh.sqlite'
+_RENEWED_ACCESS = 'worker/adaptive_200/model_access.json'
 _DEADLINE = ContextVar('paper_transition_deadline', default=None)
 _VOLUME_AUX = ContextVar('paper_volume_auxiliary', default=None)
 
@@ -171,7 +201,7 @@ def _layout(worker_root, supervisor_root, launch_file, audit_dir=None):
         raise ValueError('launch must remain separate from state copies')
     if audit_dir is not None:
         result['audit'] = _safe_root(Path(audit_dir).absolute())
-        allowed_audits=({'discord-format','storage-limit','backup-restart'} if volume is not None and volume['live'] else {'entry-history','cloud-source'})
+        allowed_audits=({'discord-format','pilot-source','storage-limit','backup-restart','lot1-source'} if volume is not None and volume['live'] else {'entry-history','cloud-source'})
         if volume is not None and result['audit'] not in {volume['auxiliary']/name for name in allowed_audits}:
             raise ValueError('volume audit namespace differs')
         if volume is None and any(result['audit'] == root or result['audit'].is_relative_to(root) or
@@ -640,6 +670,60 @@ def _verify_rollback(plan, layout):
         raise ValueError('original consistent rollback evidence changed')
 
 
+def _history_appends(plan, layout, current):
+    """Accept a completed-transition replay after append-only history growth.
+
+    The frozen rollback preimages are the reference: the schema and every
+    non-history table must stay identical, and the known history tables
+    ('renewals', 'events', 'snapshots') may only gain rows, never lose or
+    rewrite one. The renewed access document may only move forward to the
+    exact access recorded by the newest appended renewal, with its original
+    provenance intact. Any other difference is a real non-binding mutation.
+    """
+    message = 'non-binding state changed after transition'
+    if set(current) != set(plan['protected']): raise ValueError(message)
+    names = {name for name in current if current[name] != plan['protected'][name]}
+    if not names <= set(_HISTORY_TABLES) | {_RENEWED_ACCESS}: raise ValueError(message)
+    if _RENEWED_ACCESS in names and _RENEWAL_DB not in names: raise ValueError(message)
+    appended = None
+    for name in sorted(names & set(_HISTORY_TABLES)):
+        role, relative = name.split('/', 1)
+        path = _path(layout, dict(role=role, path=relative))
+        copied = layout['audit']/'rollback'/role/relative
+        with _database(path) as live, _database(copied) as before:
+            schema = list(live.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name'))
+            if schema != list(before.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name')):
+                raise ValueError(message)
+            for table in [row[1] for row in schema if row[0] == 'table']:
+                if table == 'binding': continue
+                live_rows = [list(row) for row in live.execute('SELECT * FROM '+_quote(table)+' ORDER BY rowid')]
+                before_rows = [list(row) for row in before.execute('SELECT * FROM '+_quote(table)+' ORDER BY rowid')]
+                if table in _HISTORY_TABLES[name]:
+                    if len(live_rows) < len(before_rows) or live_rows[:len(before_rows)] != before_rows:
+                        raise ValueError(message)
+                elif live_rows != before_rows: raise ValueError(message)
+                if name == _RENEWAL_DB and table == 'renewals' and len(live_rows) > len(before_rows):
+                    appended = live_rows[len(before_rows):]
+    if _RENEWED_ACCESS in names:
+        role, relative = _RENEWED_ACCESS.split('/', 1)
+        access = _read(_path(layout, dict(role=role, path=relative)))
+        # The original provenance is frozen in the plan: prepare_plan checked
+        # the worker_renewal binding provenance against model_access.json, and
+        # the hashed intent pins the plan. The compact owned-volume audit
+        # (changed_components_v1) keeps only the six binding preimages, so it
+        # has no model_access.json copy; the full audit must still keep one,
+        # and that copy must agree with the frozen provenance.
+        renewal = [c for c in plan['components'] if c['name'] == 'worker_renewal']
+        if len(renewal) != 1: raise ValueError(message)
+        provenance = _decode(renewal[0]['before']).get('provenance')
+        if not isinstance(provenance, str) or not provenance: raise ValueError(message)
+        if _read(layout['audit']/'intent.json').get('rollback_mode') is None:
+            original = _read(layout['audit']/'rollback'/role/relative)
+            if original.get('provenance_ref') != provenance: raise ValueError(message)
+        if access.get('provenance_ref') != provenance: raise ValueError(message)
+        if not appended or _hash(access) != appended[-1][1]: raise ValueError(message)
+
+
 def _change(layout, component, connections, *, reverse=False):
     _check()
     source, target = ('after','before') if reverse else ('before','after')
@@ -742,8 +826,8 @@ def apply_transition(plan, *, worker_root, supervisor_root, launch_file, audit_d
         complete = layout['audit']/'receipt.json'
         if complete.exists():
             _verify_rollback(plan,layout)
-            if _protected(layout)!=plan['protected']:
-                raise ValueError('non-binding state changed after transition')
+            current = _protected(layout)
+            if current != plan['protected']: _history_appends(plan,layout,current)
             _preflight(plan,layout)
             receipt = _read(complete)
             if receipt.get('transition_id') != plan['transition_id'] or receipt.get('status') != 'completed':
@@ -851,10 +935,14 @@ def _digest(value, length=64):
 
 
 def _purpose(plan):
+    if plan['old_commit'] == LOT1_BASE_COMMIT:
+        return LOT1_PURPOSE
     if plan['old_commit'] == BACKUP_RESTART_BASE_COMMIT:
         return 'paper_backup_restart_release_transition_v1'
     if plan['old_commit'] == STORAGE_LIMIT_BASE_COMMIT:
         return 'paper_storage_limit_release_transition_v1'
+    if plan['old_commit'] == PILOT_BASE_COMMIT:
+        return PILOT_PURPOSE
     if plan['old_commit'] == DISCORD_FORMAT_BASE_COMMIT:
         return 'paper_discord_format_release_transition_v1'
     if plan['old_commit'] == CLOUD_BASE_COMMIT:
@@ -873,7 +961,7 @@ def _purpose(plan):
 def validate_release_plan(plan):
     if not isinstance(plan, dict) or set(plan) != {'old_commit', 'new_commit', 'target', 'old', 'new'}:
         raise ValueError('exact correction release plan required')
-    if plan['old_commit'] not in {BASE_COMMIT,REPORTING_BASE_COMMIT,SNAPSHOT_BASE_COMMIT,RECOVERY_BASE_COMMIT,RELIABILITY_BASE_COMMIT,ENTRY_HISTORY_BASE_COMMIT,CLOUD_BASE_COMMIT,DISCORD_FORMAT_BASE_COMMIT,STORAGE_LIMIT_BASE_COMMIT,BACKUP_RESTART_BASE_COMMIT}:
+    if plan['old_commit'] not in {BASE_COMMIT,REPORTING_BASE_COMMIT,SNAPSHOT_BASE_COMMIT,RECOVERY_BASE_COMMIT,RELIABILITY_BASE_COMMIT,ENTRY_HISTORY_BASE_COMMIT,CLOUD_BASE_COMMIT,DISCORD_FORMAT_BASE_COMMIT,PILOT_BASE_COMMIT,STORAGE_LIMIT_BASE_COMMIT,BACKUP_RESTART_BASE_COMMIT,LOT1_BASE_COMMIT}:
         raise ValueError('correction must retain approved base commit')
     _digest(plan['new_commit'], 40)
     if plan['new_commit'] == plan['old_commit']:
@@ -901,7 +989,10 @@ def validate_release_plan(plan):
     cloud=plan['old_commit']==CLOUD_BASE_COMMIT
     if not cloud and (old['watcher'] != new['watcher'] or old['native_launcher'] != new['native_launcher']):
         raise ValueError('watcher and native launcher must remain unchanged')
-    if set(old['runtime']) != set(new['runtime']):
+    pilot=plan['old_commit']==PILOT_BASE_COMMIT
+    lot1=plan['old_commit']==LOT1_BASE_COMMIT
+    added=set(new['runtime'])-set(old['runtime'])
+    if set(old['runtime'])-set(new['runtime']) or added != (PILOT_ADDED_MODULES if pilot else LOT1_ADDED_MODULES if lot1 else set()):
         raise ValueError('runtime source inventory changed')
     if cloud:
         if _hash(old)!=CLOUD_BASE_RELEASE or _hash(new)!=CLOUD_TARGET_RELEASE:
@@ -909,6 +1000,10 @@ def validate_release_plan(plan):
         # The complete successor is pinned above. Its other Python files only
         # change from Windows checkout line endings to the canonical Git bytes.
         return
+    elif lot1:
+        if _hash(old)!=LOT1_BASE_RELEASE or _hash(old['runtime'])!=LOT1_BASE_RUNTIME:
+            raise ValueError('lot 1 predecessor differs from the installed backup restart release')
+        allowed = LOT1_MODULES
     elif plan['old_commit'] == BACKUP_RESTART_BASE_COMMIT:
         if _hash(old)!=STORAGE_LIMIT_TARGET_RELEASE or _hash(new)!=BACKUP_RESTART_TARGET_RELEASE:
             raise ValueError('backup restart predecessor or successor differs')
@@ -917,6 +1012,10 @@ def validate_release_plan(plan):
         if _hash(old)!=STORAGE_LIMIT_BASE_RELEASE or _hash(new)!=STORAGE_LIMIT_TARGET_RELEASE:
             raise ValueError('storage limit predecessor or successor differs')
         allowed = {'paper_safety.py'}
+    elif pilot:
+        if _hash(old)!=PILOT_BASE_RELEASE or _hash(old['runtime'])!=PILOT_BASE_RUNTIME:
+            raise ValueError('pilot predecessor differs from installed Discord format release')
+        allowed = {'reflect.py'}
     elif plan['old_commit'] == DISCORD_FORMAT_BASE_COMMIT:
         if _hash(old)!=CLOUD_TARGET_RELEASE:
             raise ValueError('Discord format predecessor differs from installed cloud release')
