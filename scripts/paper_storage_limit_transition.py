@@ -25,6 +25,9 @@ OLD_MAX = 500000000
 NEW_MAX = 1000000000
 RESERVE = 134217728
 EXPECTED_RUNTIME = '3b7eb68929b48c502a3b041768069274d05e7dd1508cf97e56366737b7b82258'
+# Reviewed successor: lot1_release_plan.json new runtime. Verification only;
+# unfinished transitions still require EXPECTED_RUNTIME.
+COMPLETED_RUNTIME = 'a6264f3d184d435ce61c96aca0f81a92b8f9f78b4ae584e4c0f926bc4319ebd1'
 AUDIT = '.paper-storage-limit-transition-2026-11-17'
 
 
@@ -84,8 +87,12 @@ def _transition_limit(root, *, approval_ref, experiment_id, reserve_bytes, old_m
         raise ValueError('paper-only storage transition required')
     if approval_ref != APPROVAL:
         raise ValueError('exact storage transition approval required')
-    if expected_runtime is not None and _hash(_release_hashes()) != expected_runtime:
-        raise ValueError('storage transition source differs')
+    verification_only = False
+    source_runtime = None if expected_runtime is None else _hash(_release_hashes())
+    if expected_runtime is not None and source_runtime != expected_runtime:
+        if expected_runtime != EXPECTED_RUNTIME or source_runtime != COMPLETED_RUNTIME:
+            raise ValueError('storage transition source differs')
+        verification_only = True
     root = _safe_root(Path(root).absolute())
     path = _safe_root(root / 'storage_limits.json')
     safety_path = _safe_root(root / 'paper_safety.json')
@@ -93,6 +100,8 @@ def _transition_limit(root, *, approval_ref, experiment_id, reserve_bytes, old_m
     audit = _safe_root(root / AUDIT)
     intent_path = _safe_root(audit / 'intent.json')
     receipt_path = _safe_root(audit / 'receipt.json')
+    if verification_only and (not intent_path.is_file() or not receipt_path.is_file()):
+        raise ValueError('storage transition source differs: completed proof required')
     with ownership(root, role='worker', enabled=True) as db, _artifact_lock(safety_state_path):
         raw = db.execute('SELECT state FROM lifecycle WHERE id=1').fetchone()
         if raw is None:
@@ -129,7 +138,12 @@ def _transition_limit(root, *, approval_ref, experiment_id, reserve_bytes, old_m
                 raise ValueError('active original storage pause required')
         if intent_path.exists():
             intent = _read(intent_path)
-            if (intent.get('intent_hash') != _hash({k: v for k, v in intent.items() if k != 'intent_hash'}) or
+            required = {'schema_version', 'root', 'experiment_id', 'approval_ref',
+                        'old_hash', 'new_hash', 'old_limits', 'new_limits',
+                        'old_safety', 'new_safety', 'old_safety_state', 'new_safety_state',
+                        'halt_sha256', 'observed_at', 'intent_hash'}
+            if (set(intent) != required or intent.get('schema_version') != 1 or
+                    intent.get('intent_hash') != _hash({k: v for k, v in intent.items() if k != 'intent_hash'}) or
                     intent.get('root') != str(root) or intent.get('experiment_id') != experiment_id or
                     intent.get('approval_ref') != APPROVAL or
                     intent.get('old_hash') != old_hash or intent.get('new_hash') != new_hash or
@@ -149,6 +163,8 @@ def _transition_limit(root, *, approval_ref, experiment_id, reserve_bytes, old_m
                         state.get('configuration_hash') != new_hash):
                     raise ValueError('completed storage transition differs')
                 return {'kind': 'paper_storage_limit_transition', 'status': 'already_transitioned'}
+            if verification_only:
+                raise ValueError('storage transition source differs: completed proof required')
             if current_safety_state not in (old_safety_state, new_safety_state):
                 raise ValueError('pending storage transition safety state differs')
         else:
