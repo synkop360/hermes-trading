@@ -104,6 +104,9 @@ _RENEWAL_DB = 'worker/adaptive_200/model_access_refresh.sqlite'
 _RENEWED_ACCESS = 'worker/adaptive_200/model_access.json'
 _DEADLINE = ContextVar('paper_transition_deadline', default=None)
 _VOLUME_AUX = ContextVar('paper_volume_auxiliary', default=None)
+_HASHES = ContextVar('paper_transition_hashes', default=None)
+# Same bytes as reflection_supervision._json; one encoder avoids per-row setup.
+_ROW_JSON = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False).encode
 
 
 @contextmanager
@@ -144,8 +147,12 @@ def _bounded(function):
     def call(*args, **kwargs):
         current = time.monotonic(); outer = _DEADLINE.get()
         token = _DEADLINE.set(min(current+30, outer) if outer is not None else current+30)
+        # One logical-hash cache per outermost bounded operation, never shared.
+        cache = _HASHES.set({}) if outer is None else None
         try: return function(*args, **kwargs)
-        finally: _DEADLINE.reset(token)
+        finally:
+            _DEADLINE.reset(token)
+            if cache is not None: _HASHES.reset(cache)
     return call
 
 
@@ -268,23 +275,42 @@ def _quote(name):
 
 
 def _database_hash(db, *, mask_binding=False):
+    """Hash of {'schema':..., 'tables':{name: sorted row hashes}}, streamed.
+
+    The digest is byte-identical to _hash() of that dictionary (recorded audits
+    keep verifying), but each table is folded in and released in name order.
+    """
     schema = list(db.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name'))
-    tables = {}
-    for kind, name, _, _ in schema:
+    digest = hashlib.sha256(('{"schema":'+_json(schema)+',"tables":{').encode())
+    for index, name in enumerate(sorted(name for kind, name, _, _ in schema if kind == 'table')):
         _check()
-        if kind != 'table': continue
         rows = []
         for row in db.execute('SELECT * FROM '+_quote(name)):
             _check()
             if len(rows) >= 1_000_000: raise ValueError('transition row budget exceeded')
-            row = list(row)
             if mask_binding and name == 'binding':
                 if len(row) != 2 or row[0] != 1: raise ValueError('unexpected release binding row')
-                body = _decode(row[1]); body['release'] = '<release>'; row[1] = _json(body)
-            encoded = [{'blob':value.hex()} if isinstance(value, bytes) else value for value in row]
-            rows.append(_hash(encoded))
-        tables[name] = sorted(rows)
-    return _hash({'schema':schema, 'tables':tables})
+                body = _decode(row[1]); body['release'] = '<release>'; row = (row[0], _json(body))
+            if bytes in map(type, row):
+                row = [{'blob':value.hex()} if isinstance(value, bytes) else value for value in row]
+            rows.append(_sha(_ROW_JSON(row).encode()))
+        rows.sort()
+        digest.update(((',' if index else '')+_json(name)+':'+(('["'+'","'.join(rows)+'"]') if rows else '[]')).encode())
+    digest.update(b'}}')
+    return digest.hexdigest()
+
+
+def _cached_database_hash(path, db, mask_binding):
+    """Reuse a hash inside one bounded operation only while stat is unchanged."""
+    cache = _HASHES.get()
+    def key():
+        stat = path.stat()
+        return (str(path), mask_binding, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    before = key()
+    if cache is not None and before in cache: return cache[before]
+    value = _database_hash(db, mask_binding=mask_binding)
+    if cache is not None and key() == before: cache[before] = value
+    return value
 
 
 def _protected(layout, connections=None):
@@ -298,7 +324,7 @@ def _protected(layout, connections=None):
         if name.endswith('/'): result[name] = 'directory'; continue
         if path.suffix in ('.db', '.sqlite'):
             with _database(path, connections) as db:
-                result[name] = _database_hash(db, mask_binding=masks.get(name)=='database')
+                result[name] = _cached_database_hash(path, db, masks.get(name)=='database')
         elif name in masks:
             body = _read(path); body[masks[name]] = '<release>'; result[name] = _hash(body)
         else:
