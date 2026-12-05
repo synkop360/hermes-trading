@@ -66,3 +66,54 @@ class ScaledPreparePlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(plan, report)
         self.assertLess(report['prepare_plan_s'], PLAN_SECONDS, report)
         self.assertIn('worker/adaptive_200/synthetic_history.sqlite', plan['protected'])
+
+
+def _legacy_database_hash(db, *, mask_binding=False):
+    """Formula recorded in existing audits before LAT-207 (reference only)."""
+    from hermes_trading.reflection_supervision import _hash, _json
+    schema = list(db.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name'))
+    tables = {}
+    for kind, name, _, _ in schema:
+        if kind != 'table': continue
+        rows = []
+        for row in db.execute('SELECT * FROM "'+name.replace('"', '""')+'"'):
+            row = list(row)
+            if mask_binding and name == 'binding':
+                body = json.loads(row[1]); body['release'] = '<release>'; row[1] = _json(body)
+            rows.append(_hash([{'blob':v.hex()} if isinstance(v, bytes) else v for v in row]))
+        tables[name] = sorted(rows)
+    return _hash({'schema':schema, 'tables':tables})
+
+
+class DatabaseHashCompatibilityTests(unittest.TestCase):
+    def database(self):
+        db = sqlite3.connect(':memory:'); self.addCleanup(db.close)
+        db.executescript('''CREATE TABLE binding(id INTEGER PRIMARY KEY, payload TEXT);
+            CREATE TABLE "zeta ""q"""(a, b, c); CREATE TABLE empty(x); CREATE TABLE "Été"(v);
+            CREATE INDEX zi ON "zeta ""q"""(a); CREATE VIEW v AS SELECT 1;''')
+        db.execute('INSERT INTO binding VALUES (1, ?)', (json.dumps({'release':'x', 'account':'é'}),))
+        db.executemany('INSERT INTO "zeta ""q""" VALUES (?,?,?)', [
+            (1, 'texte ☃ "q"', b'\x00\xff'), (None, 1.5e-300, -0.0), (2**62, '', b''), (1, 'texte ☃ "q"', b'\x00\xff')])
+        db.executemany('INSERT INTO "Été" VALUES (?)', [(3.141592653589793,), ('\n\t\\',)])
+        return db
+
+    def test_streamed_hash_is_byte_identical_to_recorded_formula(self):
+        db = self.database()
+        for mask in (False, True):
+            with self.subTest(mask=mask):
+                self.assertEqual(api()._database_hash(db, mask_binding=mask), _legacy_database_hash(db, mask_binding=mask))
+
+    def test_bounded_cache_rehashes_a_modified_file(self):
+        module = api(); root = Path(os.environ.get('TMPDIR', '.test-tmp-lat207'))/'cache-check'
+        root.mkdir(parents=True, exist_ok=True); path = root/'state.sqlite'; path.unlink(missing_ok=True)
+        with closing(sqlite3.connect(path)) as db: db.execute('CREATE TABLE t(v)'); db.commit()
+        def digest():
+            with module._database(path) as db: return module._cached_database_hash(path, db, False)
+        @module._bounded
+        def operation():
+            first, again = digest(), digest()
+            with closing(sqlite3.connect(path)) as db: db.execute('INSERT INTO t VALUES (1)'); db.commit()
+            return first, again, digest()
+        first, again, changed = operation()
+        self.assertEqual(first, again); self.assertNotEqual(first, changed)
+        self.assertIsNone(module._HASHES.get())
