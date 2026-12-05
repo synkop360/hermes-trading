@@ -8,7 +8,7 @@ WSL2, noyau Linux 6.18, 12 vCPU, disque SSD, CPython 3.11.18 et SQLite intégré
 
 ## État synthétique
 
-Le générateur est `tests/release_transition_scale.py` (graine 207). Il refuse tout chemin hors de `.test-tmp*/`. La base est ajoutée au fixture natif `NativeTransitionFixture` sous `worker/adaptive_200/synthetic_history.sqlite`, par lien physique, et n'est lue qu'en mode immuable.
+Le générateur est `tests/release_transition_scale.py` (graine 207). Il refuse tout chemin hors de `.test-tmp*/`. La base est ajoutée au fixture natif `NativeTransitionFixture` sous `worker/adaptive_200/synthetic_history.sqlite`, par lien physique, et n'est lue qu'en mode immuable (tests de `prepare_plan`).
 
 | Mesure | Valeur |
 |---|---|
@@ -73,14 +73,39 @@ Le seuil du test chronométré est de 20 s, soit un tiers de marge sous la borne
 
 Aucun budget n'est relevé.
 
-## Opérations `_bounded` ultérieures
+## Opérations `_bounded` ultérieures (mesurées)
 
-| Opération | Passages complets sur l'état |
+Test `ScaledApplyTransitionTests`, même base et même machine. Pour ces tests, la base est **copiée** dans le fixture, pas liée, car `apply_transition` ouvre chaque base en écriture sous `_freeze`. Le chronomètre exclut la copie. Lancement par `.venv/bin/python` (le même environnement que `uv run`).
+
+| Opération | Mode | Durée | Résultat |
+|---|---|---|---|
+| `inspect_transition` | complet | 14,24 à 15,38 s | `inspected` |
+| `prepare_plan` | compact (volume) | 13,49 à 14,31 s | plan |
+| `apply_transition`, première application | compact (volume) | 15,58 à 16,85 s | `completed` |
+| `apply_transition`, rejeu après reçu | compact (volume) | 14,10 à 15,02 s | `completed` |
+| `rollback_transition` | compact (volume) | 16,66 à 17,14 s | `rolled_back` |
+| `apply_transition` | complet (copie fermée, CLI locale) | 30,01 à 30,06 s | **`TimeoutError`**, refus |
+
+RSS pic : 428 à 433 Mo. Durées de trois runs. Dernier run du module complet : `Ran 5 tests in 190.842s` / `OK`. Le seuil des tests est de 20 s pour chaque opération en mode compact. La marge la plus faible est celle du rollback : 12,9 s sous 30 s.
+
+**Chemin de production.** `paper_cloud_install.py` et `paper_cloud_update.py` appellent `apply_transition` à l'intérieur de `volume_cutover_layout`, donc en mode compact. Ce chemin tient dans la borne à 774 Mo sans autre changement. Un seul passage complet est fait sur l'état ; les passages suivants sont servis par le cache, et la copie de rollback ne contient que les six composants de liaison.
+
+**Mode complet : limite mesurée, non corrigée.** Sans borne, le profil d'une application complète est le suivant (42,96 s au total) :
+
+| Phase | Durée |
 |---|---|
-| `inspect_transition` | Un seul passage `_protected` : environ 14 s à cette taille. |
-| `apply_transition`, mode compact du volume (`volume_cutover_layout`) | Trois passages sur l'état, dont le premier seul est complet ; les deux suivants servent le cache. Seules les bases de liaison modifiées sont recalculées. Le dernier passage porte sur la copie de rollback des six composants seulement. Raisonnement sur le code, non mesuré à cette taille. |
-| `apply_transition`, mode non compact | Copie de rollback complète (API backup) et passage complet sur cette copie, en plus du passage initial. **Non mesuré à 774 Mo ; risque de dépasser 30 s.** C'est la prochaine livraison. |
-| `rollback_transition` | Même schéma que `apply_transition` en mode compact. |
+| Passage `_protected` sur la source | 14,83 s |
+| Passage sous `_freeze` | 0,19 s (cache) |
+| Copie de rollback de tout l'état (`backup`, pas de 64 pages, puis fsync) | 11,0 s |
+| Passage `_protected` sur la copie de rollback (nouveaux fichiers, donc sans cache) | 15,94 s |
+| Six composants, reçus et passage final | 0,25 s |
+
+Deux passages logiques complets et une copie de 777 Mo ne tiennent pas dans 30 s, même avec le hachage accéléré. Le refus ne publie aucune intention et ne modifie aucune entrée : le test le vérifie (`audit_dir` absent, `_protected` égal au plan). Je n'ai pas relevé la borne et n'ai pas affaibli la vérification de la copie : les deux exigeraient une décision de périmètre. Pistes, par ordre de simplicité :
+
+1. Documenter que le mode complet est réservé aux états de moins d'environ 500 Mo (extrapolation : 42,96 s × 500/777 ≈ 27,6 s, donc à mesurer), et passer par le mode compact au-delà.
+2. Vérifier la copie de rollback par comparaison d'octets avec la source verrouillée plutôt que par un second passage logique. Cette piste change la nature de la preuve, donc demande une revue.
+
+**Constat annexe, antérieur à LAT-207.** Après le refus par dépassement, le répertoire de préparation `.<audit>-prepare-*` reste sur disque : **776 762 313 octets** mesurés. `_prepare_audit` ne le supprime pas en cas d'exception. Aucune intention n'est publiée, donc aucun état n'est faussé. En revanche, l'espace disque n'est pas rendu, ce qui pèse sur un volume. Je le signale sans le corriger, car il sort du périmètre de ce ticket.
 
 ## Reproduire
 

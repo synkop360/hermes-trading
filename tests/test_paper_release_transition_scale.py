@@ -68,6 +68,73 @@ class ScaledPreparePlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('worker/adaptive_200/synthetic_history.sqlite', plan['protected'])
 
 
+@unittest.skipUnless(SCALE_DB, 'set HERMES_LAT207_SCALE_DB to a database built by release_transition_scale.py')
+class ScaledApplyTransitionTests(unittest.IsolatedAsyncioTestCase):
+    """Measure the later _bounded operations (inspect, full apply) at 774 MB."""
+    async def asyncSetUp(self):
+        from release_transition_fixtures import NativeTransitionFixture
+        import shutil
+        self.fixture = await NativeTransitionFixture.create(self)
+        self.module = api()
+        # apply opens every database read-write: use a private copy, not a link.
+        shutil.copyfile(SCALE_DB, self.fixture.primary/'synthetic_history.sqlite')
+
+    def timed(self, report, name, call):
+        started = time.monotonic()
+        try: result = call(); report[name+'_status'] = result['status']
+        except TimeoutError as error: report[name+'_error'] = str(error)
+        report[name+'_s'] = round(time.monotonic()-started, 2)
+
+    def finish(self, report, names):
+        report['rss_peak_mb'] = round(_rss_mb())
+        print('LAT207 '+json.dumps(report, sort_keys=True), file=sys.stderr)
+        for name, status in names:
+            self.assertEqual(report.get(name+'_status'), status, report)
+            self.assertLess(report[name+'_s'], PLAN_SECONDS, report)
+
+    async def test_full_closed_copy_inspect_and_apply_on_774_mb_state(self):
+        f = self.fixture; m = self.module; report = dict(mode='full')
+        options = dict(worker_root=f.worker_root, supervisor_root=f.supervisor_root,
+                       launch_file=f.launch_file, audit_dir=f.audit_dir)
+        plan = m.prepare_plan(f.worker_root, f.supervisor_root, f.launch_file,
+                              release_plan=f.release_plan, expected_identity=f.expected_identity)
+        self.timed(report, 'inspect', lambda: m.inspect_transition(plan, **options))
+        self.timed(report, 'apply', lambda: m.apply_transition(
+            plan, **options, apply=True, approval_ref='explicit-synthetic-test-approval'))
+        # Measured limit (docs/LAT207_TRANSITION_PLAN_SCALE.md): the full rollback
+        # copy of 774 MB plus two logical passes does not fit in thirty seconds.
+        # It must refuse before publishing any intent and leave every input intact.
+        stages = list(f.audit_dir.parent.glob('.'+f.audit_dir.name+'-prepare-*'))
+        report['leftover_stage_bytes'] = sum(p.stat().st_size for d in stages for p in d.rglob('*') if p.is_file())
+        self.assertIn('thirty seconds', report.get('apply_error', ''), report)
+        self.assertFalse(f.audit_dir.exists())
+        self.assertEqual(m._protected(m._layout(f.worker_root, f.supervisor_root, f.launch_file)), plan['protected'])
+        self.finish(report, (('inspect', 'inspected'),))
+
+    async def test_compact_volume_apply_and_replay_on_774_mb_state(self):
+        """Production path: paper_cloud_install/update run inside the volume layout."""
+        import shutil
+        from hermes_trading.reflection_supervision import _hash
+        f = self.fixture; m = self.module; report = dict(mode='compact')
+        aux = f.worker_root/'.paper-cloud-cutover'; aux.mkdir()
+        supervisor = aux/'supervisor'; shutil.copytree(f.supervisor_root, supervisor)
+        launch = aux/'launch.json'; shutil.copyfile(f.launch_file, launch)
+        (aux/'owner.json').write_text(json.dumps(dict(schema_version=1, purpose='paper_cloud_auxiliary_v1',
+            worker_root=str(f.worker_root), policy_hash=_hash(f.policy), account_hash=_hash(f.account))))
+        options = dict(worker_root=f.worker_root, supervisor_root=supervisor, launch_file=launch,
+                       audit_dir=aux/'cloud-source')
+        apply = lambda: m.apply_transition(plan, **options, apply=True, approval_ref='synthetic-compact-scale')
+        with m.volume_cutover_layout(f.worker_root):
+            started = time.monotonic()
+            plan = m.prepare_plan(f.worker_root, supervisor, launch, release_plan=f.release_plan,
+                                  expected_identity=f.expected_identity)
+            report['prepare_s'] = round(time.monotonic()-started, 2)
+            self.timed(report, 'apply', apply)
+            self.timed(report, 'replay', apply)
+            self.timed(report, 'rollback', lambda: m.rollback_transition(
+                plan, **options, apply=True, approval_ref='synthetic-compact-scale'))
+        self.finish(report, (('apply', 'completed'), ('replay', 'completed'), ('rollback', 'rolled_back')))
+
 def _legacy_database_hash(db, *, mask_binding=False):
     """Formula recorded in existing audits before LAT-207 (reference only)."""
     from hermes_trading.reflection_supervision import _hash, _json
