@@ -24,8 +24,8 @@ Le générateur est `tests/release_transition_scale.py` (graine 207). Il refuse 
 | Fichier SQLite | 774 619 136 octets (page_size 4096, page_count 189 116) |
 | État total hors launch (worker + supervisor) | 776 762 268 octets |
 | `synthetic_quotes` | 1 000 000 lignes : INTEGER, TEXT, INTEGER, REAL, REAL, INTEGER ; 55,3 Mo de charge utile |
-| `synthetic_journal` | 1 000 000 lignes : JSON de 12 à 36 réels et texte de 40 à 160 caractères, distribution uniforme ; 469,8 Mo |
-| `synthetic_snapshots` | 117 000 lignes : BLOB aléatoire de 400 à 2200 octets, REAL ou NULL (1 ligne sur 5) ; 153,9 Mo |
+| `synthetic_journal` | 1 000 000 lignes : JSON de 12 à 35 réels et texte de 40 à 159 caractères, distribution uniforme ; 469,8 Mo |
+| `synthetic_snapshots` | 117 000 lignes : BLOB aléatoire de 400 à 2199 octets, REAL pour une ligne sur cinq et NULL pour quatre lignes sur cinq ; 153,9 Mo |
 | Index | `synthetic_quotes_symbol(symbol, at_ms)` |
 
 Le coût de hachage vient de vraies lignes de types mêlés, pas de pages de remplissage. Deux tables sont exactement au budget de 1 000 000 lignes.
@@ -77,7 +77,7 @@ Mesure d'un premier run sur un hôte peu chargé. Le seuil du test chronométré
 |---|---|---|
 | Lignes par table | 1 000 000 | Inchangé ; la 1 000 001ᵉ ligne est refusée (`transition row budget exceeded`). Il borne aussi la mémoire du passage : une seule liste de 1 000 000 empreintes vit à la fois. |
 | Octets de l'état | 1 000 000 000 | Inchangé ; refus au-delà (`transition byte budget exceeded`). Extrapolation linéaire, non mesurée : `prepare_plan` ≈ 16,76 × 1e9 / 7,77e8 ≈ 21,6 s, encore sous 30 s. |
-| Fichiers | 8192 | Inchangé ; refus au-delà (`transition file budget exceeded`). Le cache n'ajoute qu'un `stat` par base. |
+| Fichiers | 8192 | Inchangé ; refus au-delà (`transition file budget exceeded`). Le compteur accepte au plus 8192 entrées (fichiers et répertoires) dans worker et supervisor ; le fichier launch est ajouté ensuite. Le cache n'ajoute qu'un `stat` par base. |
 
 Aucun budget n'est relevé.
 
@@ -159,3 +159,88 @@ HERMES_LAT207_SCALE_DB=$PWD/.test-tmp-lat207/scale.sqlite TMPDIR=$PWD/.test-tmp-
 | q07 | 20 | `Ran 222 tests in 36.812s` / `OK` |
 
 Total : 2 186 tests, aucun échec ni erreur. `test_quote_checkpoint` passe ici sans `CapacityUnavailable`. Un premier lancement de `test_paired_worker_long_replay` au sein d'une partie groupée a été interrompu par la fin du run Paperclip (aucun résultat) ; il a été relancé seul.
+
+### Manifeste des 199 modules
+
+Liste de référence : `ls tests/test_*.py | sort`, soit 199 modules distincts. Chaque partie est une tranche contiguë de ce tri ; les tranches ne se recouvrent pas et couvrent les positions 1 à 199. Les journaux bruts des parties groupées ont disparu avec le répertoire temporaire de leur run ; les listes ci-dessous sont reconstruites depuis ce tri, qui retrouve exactement toutes les bornes et tous les effectifs consignés au moment des runs (37, 24, 23, 10, 1, 8, 17, 16, 22, 21, 20). Les résultats sont ceux consignés alors, sans nouveau lancement. Le module d'échelle (`test_paper_release_transition_scale`, position 124) est dans q04 et s'y saute sans `HERMES_LAT207_SCALE_DB` ; `test_quote_checkpoint` (position 155) est dans q05.
+
+**p00** — modules 1 à 37 du tri (37 modules) ; résultat : `Ran 391 tests in 401.054s` / `OK (skipped=3)`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_archive_account_history test_archive_account_restore test_archive_capacity test_archive_capture_progress test_archive_certificate test_archive_coordinator test_archive_fixture_cleanup test_archive_journal test_archive_nonce test_archive_nonce_transport test_archive_protective_capture test_archive_protective_export test_archive_protective_receiver test_archive_protective_session test_archive_protective_source test_archive_protective_transport test_archive_protective_witness test_archive_protective_worker test_archive_quote_retention test_archive_receiver test_archive_receiver_export test_archive_recovery_cut test_archive_review test_archive_shared_history test_archive_shared_resolver test_archive_snapshot test_archive_store test_archive_supervisor_recovery test_archive_transfer test_archive_witness test_archive_witness_socket test_archive_witness_source test_archive_witness_transport test_archive_witness_worker test_archive_worker test_artifacts test_cloud_model_credentials
+```
+
+**q00** — modules 38 à 61 du tri (24 modules) ; résultat : `Ran 183 tests in 17.523s` / `OK`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_cloud_supervisor_launch test_collector_entry_history test_colocated test_control test_control_api test_control_auth test_control_client test_control_server test_costs test_crowding_study test_current_venue_execution test_current_venue_reporting test_current_venue_review test_current_venue_worker test_daily_breakout test_discord_bot test_domain test_entry_contracts test_entry_cost_reserve test_exchange test_execution test_execution_parity test_execution_service test_fetch_historical_data
+```
+
+**q01** — modules 62 à 84 du tri (23 modules) ; résultat : `Ran 323 tests in 50.413s` / `OK`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_funding_carry test_funds test_global_reflection test_hermes_watch_cadence test_hypothesis_repair test_journal_storage test_live_cycle test_loop_funds test_market_capture test_market_data test_model_access_refresh test_model_runner test_monthly_rotation test_native_supervisor_launcher test_notification_cadence test_notifications test_operational_scripts test_paired_cost_stress test_paired_inception test_paired_order_feasibility test_paired_packet_storage test_paired_paper test_paired_performance_report
+```
+
+**q02b** — modules 95 à 95 du tri (1 modules) ; résultat : `Ran 2 tests in 145.818s` / `OK`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_paired_worker_long_replay
+```
+
+**q02c** — modules 96 à 103 du tri (8 modules) ; résultat : `Ran 60 tests in 7.979s` / `OK`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_paper_archive_repack test_paper_backup test_paper_boot test_paper_candidate_check test_paper_cloud_auth test_paper_cloud_install test_paper_cloud_maintenance test_paper_cloud_release_transition
+```
+
+**q03** — modules 104 à 120 du tri (17 modules) ; résultat : `Ran 171 tests in 81.038s` / `OK (skipped=8)`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_paper_cloud_service test_paper_compact_history test_paper_discord_format_update test_paper_discord_transition test_paper_entry_history_release_transition test_paper_handoff test_paper_history_retention test_paper_local_transport test_paper_lot1_source_update test_paper_notification_capture test_paper_notifications test_paper_offline test_paper_offline_reflection test_paper_pilot_launcher test_paper_pilot_source_update test_paper_publication test_paper_recovery_release_transition
+```
+
+**q04** — modules 121 à 136 du tri (16 modules) ; résultat : `Ran 148 tests in 252.141s` / `OK (skipped=3)`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_paper_release_transition test_paper_release_transition_cross_host test_paper_release_transition_integration test_paper_release_transition_scale test_paper_reliability_release_transition test_paper_safety test_paper_safety_worker test_paper_service_health test_paper_snapshot_release_transition test_paper_storage_limit_transition test_paper_storage_recovery test_paper_strategy_proposal test_paper_supervisor_health test_paper_supervisor_recovery test_paper_supervisor_service test_persistence
+```
+
+**q05** — modules 137 à 158 du tri (22 modules) ; résultat : `Ran 283 tests in 133.066s` / `OK`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_pilot_market test_pilot_paper test_pilot_replay test_pnl_graph test_position_viewer test_positions test_primary_candidate test_profitability test_profitability_experiments test_proposal_transport test_prospective_execution test_protective_stops test_providers test_publication_timeline test_pull_paper_backup test_qualification test_qualification_evidence test_qualification_runner test_quote_checkpoint test_quote_checkpoint_state test_quote_control_segment test_quote_plan_prefix
+```
+
+**q06** — modules 159 à 179 du tri (21 modules) ; résultat : `Ran 321 tests in 58.151s` / `OK`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_quote_retention_worker test_recette_alert_demo test_recette_evidence test_recette_fingerprint test_recette_incident_replay test_recette_service test_recette_status_report test_reconciliation test_reflection_outcomes test_reflection_supervision test_release_transition_fixture test_return_validation test_risk test_score_reflect test_signal_quality test_snapshot_plus_names test_snapshot_publication_window test_storage_admission test_storage_alerts test_storage_projection test_storage_recovery
+```
+
+**q07** — modules 180 à 199 du tri (20 modules) ; résultat : `Ran 222 tests in 36.812s` / `OK`
+
+```
+PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest test_strategy_registry test_supervised_watcher test_supervisor_budget test_supervisor_launch test_supervisor_lifecycle test_supervisor_snapshot_retry test_supervisor_sync test_supervisor_usage_feed test_supervisor_usage_source test_training_decimal test_training_loop test_venue_candidate test_venue_constraints test_viewer_data test_wallet_cost_accrual test_wallet_metrics test_wallet_observer test_wallet_worker_integration test_worker_archive_boundary test_worker_recovery
+```
+
+**q02a** — modules 85 à 94 (10 modules), lancés un par un. Les sorties individuelles d'origine n'ayant pas été conservées, ces 10 modules ont été relancés un par un le 05/12 sur `732f152` (code de `scripts/` et `hermes_trading/` identique à `489f406`), au premier plan, `libnosync` en préfixe :
+
+```
+LD_PRELOAD=/paperclip/tools/nosync/libnosync.so TMPDIR=$PWD/.test-tmp-lat207/q02a PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest MODULE
+```
+
+| Module | Résultat |
+|---|---|
+| `test_paired_primary` | `Ran 9 tests in 0.013s` / `OK` |
+| `test_paired_primary_archive` | `Ran 4 tests in 148.748s` / `OK` |
+| `test_paired_primary_finance` | `Ran 6 tests in 11.164s` / `OK` |
+| `test_paired_primary_supervision` | `Ran 10 tests in 9.602s` / `OK` |
+| `test_paired_report_history` | `Ran 4 tests in 22.906s` / `OK` |
+| `test_paired_report_horizon` | `Ran 1 test in 268.672s` / `OK` |
+| `test_paired_risk` | `Ran 3 tests in 0.001s` / `OK` |
+| `test_paired_source_validation` | `Ran 10 tests in 4.700s` / `OK` |
+| `test_paired_statistics` | `Ran 10 tests in 0.124s` / `OK` |
+| `test_paired_worker` | `Ran 25 tests in 10.145s` / `OK` |
+
+Total q02a : 82 tests, tous `OK`, comme au premier passage. `test_paired_report_horizon` prend 268,7 s ici contre 229,7 s au premier passage, sous la charge de l'hôte partagé.
