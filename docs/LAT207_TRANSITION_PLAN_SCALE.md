@@ -6,6 +6,14 @@ Mesures du 2026-12-05 sur un état entièrement synthétique, sans aucune copie 
 
 WSL2, noyau Linux 6.18, 12 vCPU, disque SSD, CPython 3.11.18 et SQLite intégré, lancés par `uv run`. Un seul processus, au premier plan.
 
+## Représentativité des durées
+
+Toutes les durées de ce rapport ont été mesurées dans l'environnement des agents : WSL2, Ryzen 5 3600 à 12 vCPU, 16 Go, SSD local, hôte partagé avec d'autres agents. Elles **ne proviennent pas du service de production**, qui tourne sous Railway avec 1 vCPU et 2 Go. Le hachage est mono-fil, donc le nombre de cœurs pèse peu, mais un vCPU plus lent ou partagé et un disque réseau allongent les durées.
+
+D'une machine à l'autre ou d'une charge à l'autre, l'écart est déjà net ici. `apply` compact prend 15,6 s sur un hôte peu chargé (premiers runs), 20,69 s dans la revue de Stella et jusqu'à 23,44 s sur 5 passages sous charge, soit +50 % pour le même code. La marge restante sous la borne de 30 s va donc de 14,4 s à **6,1 s** au maximum observé, qui est `prepare_plan` compact à 23,89 s. Un ralentissement de plus de 25 % par rapport à ce maximum ferait refuser l'opération par la borne. Le refus resterait propre (pas d'intention publiée), mais la transition n'aurait pas lieu.
+
+Rien dans ce rapport ne vaut validation en production. La répétition sur une copie de l'état de production, dans le service Railway, est à faire par Thomas.
+
 ## État synthétique
 
 Le générateur est `tests/release_transition_scale.py` (graine 207). Il refuse tout chemin hors de `.test-tmp*/`. La base est ajoutée au fixture natif `NativeTransitionFixture` sous `worker/adaptive_200/synthetic_history.sqlite`, par lien physique, et n'est lue qu'en mode immuable (tests de `prepare_plan`).
