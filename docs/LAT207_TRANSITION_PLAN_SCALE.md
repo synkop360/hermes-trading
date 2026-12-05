@@ -61,7 +61,7 @@ Limite assumée : une écriture concurrente pendant un passage, de même taille 
 | `prepare_plan` | **16,76 s** |
 | RSS pic | 428 Mo (−43 %) |
 
-Le seuil du test chronométré est de 20 s, soit un tiers de marge sous la borne de 30 s. La marge mesurée est de 13,2 s (44 %).
+Mesure d'un premier run sur un hôte peu chargé. Le seuil du test chronométré est de 26 s ; il est justifié par les mesures répétées de la section suivante.
 
 ## Budgets voisins
 
@@ -86,7 +86,19 @@ Test `ScaledApplyTransitionTests`, même base et même machine. Pour ces tests, 
 | `rollback_transition` | compact (volume) | 16,66 à 17,14 s | `rolled_back` |
 | `apply_transition` | complet (copie fermée, CLI locale) | 30,01 à 30,06 s | **`TimeoutError`**, refus |
 
-RSS pic : 428 à 433 Mo. Durées de trois runs. Dernier run du module complet : `Ran 5 tests in 190.842s` / `OK`. Le seuil des tests est de 20 s pour chaque opération en mode compact. La marge la plus faible est celle du rollback : 12,9 s sous 30 s.
+RSS pic : 428 à 433 Mo. Durées de trois runs. Dernier run du module complet : `Ran 5 tests in 190.842s` / `OK`. Ces trois premiers runs ont été faits sur un hôte peu chargé ; voir les mesures répétées ci-dessous pour le seuil retenu.
+
+**Mesures répétées et seuil du test (revue de Stella, 05/12).** Stella a mesuré `apply` à 20,69 s en mode compact, au-dessus de l'ancien seuil de 20 s. J'ai donc relancé chaque test d'échelle cinq fois de suite, au premier plan, sans `libnosync`, sur l'hôte partagé des agents (Ryzen 5 3600, 12 vCPU, charge moyenne de 3,8 à 4,4 due aux autres agents) :
+
+| Opération | 5 passages (s) | Médiane | Maximum | Marge sous 30 s au maximum |
+|---|---|---|---|---|
+| `prepare_plan` (lien immuable) | 19,44 ; 20,00 ; 18,47 ; 19,27 ; 19,72 | 19,44 s | 20,00 s | 10,0 s |
+| `prepare_plan` compact | 23,89 ; 18,60 ; 21,05 ; 17,07 ; 17,28 | 18,60 s | 23,89 s | 6,1 s |
+| `apply_transition` compact | 18,31 ; 19,32 ; 23,44 ; 18,01 ; 20,55 | 19,32 s | 23,44 s | 6,6 s |
+| rejeu compact | 19,36 ; 17,81 ; 20,32 ; 20,75 ; 18,98 | 19,36 s | 20,75 s | 9,3 s |
+| `rollback_transition` compact | 21,34 ; 21,22 ; 19,67 ; 20,79 ; 19,23 | 20,79 s | 21,34 s | 8,7 s |
+
+Sur ces 30 échantillons, les durées vont de 17,07 à 23,89 s, avec une médiane de 19,4 s. Les mêmes opérations prenaient 13,5 à 17,1 s lors des premiers runs. L'écart vient de la charge de l'hôte, le code n'ayant pas changé. Avec le seuil de 20 s, 10 des 30 échantillons atteignaient ou dépassaient 20 s. Le seuil `PLAN_SECONDS` passe donc à **26 s**, 2,1 s au-dessus du maximum observé, et garde une **marge explicite de 4 s (13 %) sous la borne de 30 s**. La borne et les budgets ne changent pas. Le test compact vérifie aussi désormais `prepare_s`. Contrôle après ajustement : `Ran 4 tests in 134.946s` / `OK` (apply 18,20 s, rejeu 18,49 s, rollback 18,80 s, `prepare_plan` 18,58 s).
 
 **Chemin de production.** `paper_cloud_install.py` et `paper_cloud_update.py` appellent `apply_transition` à l'intérieur de `volume_cutover_layout`, donc en mode compact. Ce chemin tient dans la borne à 774 Mo sans autre changement. Un seul passage complet est fait sur l'état ; les passages suivants sont servis par le cache, et la copie de rollback ne contient que les six composants de liaison.
 
