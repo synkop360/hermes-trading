@@ -107,6 +107,11 @@ Deux passages logiques complets et une copie de 777 Mo ne tiennent pas dans 30 s
 
 **Constat annexe, antérieur à LAT-207.** Après le refus par dépassement, le répertoire de préparation `.<audit>-prepare-*` reste sur disque : **776 762 313 octets** mesurés. `_prepare_audit` ne le supprime pas en cas d'exception. Aucune intention n'est publiée, donc aucun état n'est faussé. En revanche, l'espace disque n'est pas rendu, ce qui pèse sur un volume. Je le signale sans le corriger, car il sort du périmètre de ce ticket.
 
+**Décision de coordination (Keola, 05/12, périmètre LAT-205).**
+
+- Mode complet : la borne de 30 s est conservée. Le refus à environ 777 Mo (43 s mesurées sans borne) est la limite documentée de cette livraison. La vérification de la copie n'est pas remplacée et la borne n'est pas relevée. Le chemin compact de la commande standard (`paper_cloud_install`/`paper_cloud_update`) reste celui à valider en revue.
+- Répertoire de préparation après refus : résidu de 776 762 313 octets. Scénario : `apply_transition` en mode complet (copie fermée, CLI locale) sur un état d'environ 777 Mo, `TimeoutError` à 30 s pendant `_prepare_audit`, le répertoire `.<audit>-prepare-*` reste à côté de l'audit. Transmis à LAT-208 (pic disque). Aucun nettoyage automatique dans cette livraison : il demande une analyse séparée des garanties de reprise et de conservation des preuves.
+
 ## Reproduire
 
 ```
@@ -114,3 +119,23 @@ uv run python tests/release_transition_scale.py build .test-tmp-lat207/scale.sql
 HERMES_LAT207_SCALE_DB=$PWD/.test-tmp-lat207/scale.sqlite TMPDIR=$PWD/.test-tmp-lat207 \
     PYTHONPATH=$PWD/tests:$PWD uv run python -m unittest test_paper_release_transition_scale
 ```
+
+## Suite Linux complète (commit 489f406, code inchangé depuis)
+
+199 modules `tests/test_*.py`, exécutés au premier plan par parties de moins de 10 min (`PYTHONPATH=$PWD/tests:$PWD .venv/bin/python -m unittest MODULES`, `libnosync` en préfixe pour les parties lancées le 05/12 après 09:13 UTC). Le module d'échelle se saute sans `HERMES_LAT207_SCALE_DB` ; il est mesuré à part ci-dessus.
+
+| Partie | Modules | Résultat |
+|---|---|---|
+| p00 | 37 premiers (`test_a*` à `test_cloud_model_credentials`) | `Ran 391 tests in 401.054s` / `OK (skipped=3)` |
+| q00 | 24 | `Ran 183 tests in 17.523s` / `OK` |
+| q01 | 23 | `Ran 323 tests in 50.413s` / `OK` |
+| q02a | 10 (`test_paired_primary` à `test_paired_worker`, un par un) | 82 tests, tous `OK` (le plus long : `test_paired_report_horizon`, 229,7 s) |
+| q02b | `test_paired_worker_long_replay` seul | `Ran 2 tests in 145.818s` / `OK` |
+| q02c | 8 (`test_paper_archive_repack` à `test_paper_cloud_release_transition`) | `Ran 60 tests in 7.979s` / `OK` |
+| q03 | 17 | `Ran 171 tests in 81.038s` / `OK (skipped=8)` |
+| q04 | 16 | `Ran 148 tests in 252.141s` / `OK (skipped=3)` |
+| q05 | 22 (dont `test_quote_checkpoint`) | `Ran 283 tests in 133.066s` / `OK` |
+| q06 | 21 | `Ran 321 tests in 58.151s` / `OK` |
+| q07 | 20 | `Ran 222 tests in 36.812s` / `OK` |
+
+Total : 2 186 tests, aucun échec ni erreur. `test_quote_checkpoint` passe ici sans `CapacityUnavailable`. Un premier lancement de `test_paired_worker_long_replay` au sein d'une partie groupée a été interrompu par la fin du run Paperclip (aucun résultat) ; il a été relancé seul.
